@@ -1,42 +1,10 @@
-export interface Holiday {
-  date: string;
-  localName?: string;
-  name?: string;
-  global?: boolean;
-  counties?: string[] | null;
-}
+import { createPublicHolidayRegistry } from './vacay.holiday-provider';
+import { nagerHolidayProvider } from './vacay.nager-holidays';
+import { taiwanHolidayProvider } from './vacay.tw-holidays';
 
-interface NagerHolidayV4 {
-  date: string;
-  name: string;
-  nationalHoliday: boolean;
-  subdivisionCodes: string[] | null;
-}
+export type { Holiday } from './vacay.holiday-provider';
 
-/** Adapt Nager.Holidays v4 records to Vacay's long-standing holiday shape. */
-export function normalizeNagerHolidays(data: unknown): Holiday[] | undefined {
-  if (!Array.isArray(data)) return undefined;
-  const holidays: Holiday[] = [];
-  for (const row of data) {
-    if (
-      !row ||
-      typeof row !== 'object' ||
-      typeof row.date !== 'string' ||
-      typeof row.name !== 'string' ||
-      typeof row.nationalHoliday !== 'boolean' ||
-      (row.subdivisionCodes !== null &&
-        (!Array.isArray(row.subdivisionCodes) ||
-          row.subdivisionCodes.some((code: unknown) => typeof code !== 'string')))
-    )
-      return undefined;
-    const holiday = row as NagerHolidayV4;
-    holidays.push({
-      date: holiday.date,
-      name: holiday.name,
-      localName: holiday.name,
-      global: holiday.nationalHoliday,
-      counties: holiday.subdivisionCodes,
-    });
-  }
-  return holidays;
-}
+// Implement PublicHolidayCountryProvider and register it here to add a country-specific source.
+const publicHolidays = createPublicHolidayRegistry(nagerHolidayProvider, [taiwanHolidayProvider]);
+
+export const { fetchCountries: fetchPublicHolidayCountries, fetchHolidays: fetchPublicHolidayData } = publicHolidays;

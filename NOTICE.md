@@ -71,6 +71,14 @@ own switch in the admin panel. https://cloud.google.com/maps-platform/terms
 `server/assets/airports.json` is built from **OurAirports**
 (https://ourairports.com/data/), released into the public domain.
 
+## Taiwan's Directorate-General of Personnel Administration — public holidays
+
+Vacay uses the [government office calendar](https://data.gov.tw/dataset/14718)
+published by Taiwan's Directorate-General of Personnel Administration on the
+Government Open Data Platform under the
+[Open Government Data License, version 1.0](https://data.gov.tw/license).
+TREK extracts the named days off and converts their dates to ISO format.
+
 ## Typefaces: Studio books and the app
 
 Every typeface a book can be set in, and the app's own (Poppins, MuseoModerno,

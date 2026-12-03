@@ -1,6 +1,6 @@
 /**
- * VacayService and its public holiday provider (Nager.Holidays v4): fetch
- * hygiene, the size cap, malformed codes, the mapping of v4 rows and the cache
+ * VacayService and its public holiday providers: fetch hygiene, the size cap,
+ * malformed codes, provider response mapping and the cache
  * with its TTL. A module of its own, built through Nest, with the provider
  * cache cleared before every case.
  */
@@ -21,6 +21,23 @@ const db = createSnapshotTestDb();
 let t: TestModule;
 let svc: VacayService;
 const orm = () => t.get(MikroORM);
+
+const taiwanCatalogUrl = 'https://data.gov.tw/api/v2/rest/dataset/14718';
+const taiwanCsvHeader = '西元日期,星期,是否放假,備註';
+const taiwan = { countryCode: 'TW', name: 'Taiwan' };
+
+function taiwanCalendar(year: number, file: string, suffix = '', encoding = 'UTF-8') {
+  return {
+    resourceDescription: `${year - 1911}年中華民國政府行政機關辦公日曆表${suffix}`,
+    resourceFormat: 'CSV',
+    resourceDownloadUrl: `https://www.dgpa.gov.tw/FileConversion?filename=dgpa/files/${file}.csv`,
+    resourceCharacterEncoding: encoding,
+  };
+}
+
+function taiwanCatalog(...distribution: ReturnType<typeof taiwanCalendar>[]) {
+  return Response.json({ success: true, result: { distribution } });
+}
 
 beforeAll(async () => {
   t = await createTestModule({ db, imports: [VacayModule] });
@@ -45,14 +62,21 @@ async function setupUserWithPlan() {
 }
 
 describe('Vacay holiday provider', () => {
-  it('VACAY-SVC-070: reports an upstream non-2xx and does not cache the error', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 502, json: async () => ({}) });
+  it('VACAY-SVC-070: lists Taiwan during catalog failures and caches the full list after recovery', async () => {
+    const germany = { countryCode: 'DE', name: 'Germany' };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValueOnce(Response.json([germany]));
     vi.stubGlobal('fetch', fetchMock);
     const fresh = svc;
 
-    expect(await asLegacyResult(fresh.getCountries())).toEqual({ error: 'Failed to fetch countries', status: 502 });
-    expect(await asLegacyResult(fresh.getCountries())).toEqual({ error: 'Failed to fetch countries', status: 502 });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(await fresh.getCountries()).toEqual({ data: [taiwan] });
+    expect(await fresh.getCountries()).toEqual({ data: [taiwan] });
+    expect(await fresh.getCountries()).toEqual({ data: [germany, taiwan] });
+    expect(await fresh.getCountries()).toEqual({ data: [germany, taiwan] });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(fetchMock).toHaveBeenCalledWith(
       'https://nagerholidays.com/api/v4/Countries/Available',
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
@@ -101,7 +125,7 @@ describe('Vacay holiday provider', () => {
     );
   });
 
-  it('VACAY-SVC-070f: passes through v4 country records and caches them', async () => {
+  it('VACAY-SVC-070f: adds Taiwan to the v4 country records and caches the list', async () => {
     const countries = [
       { countryCode: 'US', name: 'United States' },
       { countryCode: 'CN', name: 'China' },
@@ -110,13 +134,112 @@ describe('Vacay holiday provider', () => {
     vi.stubGlobal('fetch', fetchMock);
     const fresh = svc;
 
-    expect((await fresh.getCountries()).data).toEqual(countries);
-    expect((await fresh.getCountries()).data).toEqual(countries);
+    const expected = [...countries, { countryCode: 'TW', name: 'Taiwan' }];
+    expect((await fresh.getCountries()).data).toEqual(expected);
+    expect((await fresh.getCountries()).data).toEqual(expected);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith(
       'https://nagerholidays.com/api/v4/Countries/Available',
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
+  });
+
+  it('prefers the registered Taiwan option when Nager also lists Taiwan', async () => {
+    const countries = [{ countryCode: 'TW', name: 'Taiwan from Nager' }];
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => countries }));
+
+    expect((await svc.getCountries()).data).toEqual([{ countryCode: 'TW', name: 'Taiwan' }]);
+  });
+
+  it('loads holidays and observed days from the official Taiwan CSV and caches them', async () => {
+    const calendar = taiwanCalendar(2023, '2023');
+    const csv = [
+      `\uFEFF${taiwanCsvHeader}`,
+      '20230101,日,2,開國紀念日',
+      '20230102,一,2,補假',
+      '20230107,六,0,補行上班',
+      '20230108,日,2,',
+      '20230122,日,2,"春節,農曆初一"',
+    ].join('\r\n');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(taiwanCatalog(taiwanCalendar(2022, '2022'), calendar))
+      .mockResolvedValueOnce(new Response(csv, { headers: { 'content-type': 'application/octet-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const expected = [
+      { date: '2023-01-01', name: '開國紀念日', localName: '開國紀念日', global: true, counties: null },
+      { date: '2023-01-02', name: '補假', localName: '補假', global: true, counties: null },
+      { date: '2023-01-22', name: '春節,農曆初一', localName: '春節,農曆初一', global: true, counties: null },
+    ];
+    expect((await svc.getHolidays('2023', 'TW')).data).toEqual(expected);
+    expect((await svc.getHolidays('2023', 'tw')).data).toEqual(expected);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const requestOptions = expect.objectContaining({ signal: expect.any(AbortSignal), redirect: 'error' });
+    expect(fetchMock).toHaveBeenNthCalledWith(1, taiwanCatalogUrl, requestOptions);
+    expect(fetchMock).toHaveBeenNthCalledWith(2, calendar.resourceDownloadUrl, requestOptions);
+  });
+
+  it('chooses the newest official revision and reads its Big5 CSV', async () => {
+    const latest = taiwanCalendar(2025, '2025-latest', '（1141020更新）', 'BIG5');
+    // Official-style Big5 rows for the October 24 substitute day and October 25 holiday.
+    const csv = Buffer.from(
+      'puikuKTptMEsrFC0wSysT6dfqfGwsiyzxrX5DQoyMDI1MTAyNCykrSwyLLjJsLINCjIwMjUxMDI1LKS7LDIsu0/GV6X6tF+6W6r3qvmlarnnwFmkarG2rPapwKTpDQo=',
+      'base64',
+    );
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        taiwanCatalog(
+          latest,
+          taiwanCalendar(2025, '2025-older', '(1140613更新)'),
+          taiwanCalendar(2025, '2025-original'),
+          taiwanCalendar(2025, '2025-google', '_Google行事曆專用(修正版)'),
+        ),
+      )
+      .mockResolvedValueOnce(new Response(new Uint8Array(csv)));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const october25 = '臺灣光復暨金門古寧頭大捷紀念日';
+    expect((await svc.getHolidays('2025', 'TW')).data).toEqual([
+      { date: '2025-10-24', name: '補假', localName: '補假', global: true, counties: null },
+      { date: '2025-10-25', name: october25, localName: october25, global: true, counties: null },
+    ]);
+    expect(fetchMock).toHaveBeenLastCalledWith(latest.resourceDownloadUrl, expect.anything());
+  });
+
+  it('only follows official Taiwan CSV links from the catalog', async () => {
+    const calendar = taiwanCalendar(2026, '2026');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(taiwanCatalog({ ...calendar, resourceDownloadUrl: 'https://example.test/calendar.csv' }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect(await asLegacyResult(svc.getHolidays('2026', 'TW'))).toEqual({
+      error: 'Failed to fetch holidays',
+      status: 502,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not cache a missing or malformed Taiwan calendar', async () => {
+    const calendar = taiwanCalendar(2026, '2026');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(taiwanCatalog(taiwanCalendar(2025, '2025')))
+      .mockResolvedValueOnce(taiwanCatalog(calendar))
+      .mockResolvedValueOnce(new Response(`${taiwanCsvHeader}\r\n20260230,一,2,補假`))
+      .mockResolvedValueOnce(taiwanCatalog(calendar))
+      .mockResolvedValueOnce(new Response(`${taiwanCsvHeader}\r\n20260101,四,2,開國紀念日`));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const error = { error: 'Failed to fetch holidays', status: 502 };
+    expect(await asLegacyResult(svc.getHolidays('2026', 'TW'))).toEqual(error);
+    expect(await asLegacyResult(svc.getHolidays('2026', 'TW'))).toEqual(error);
+    expect((await svc.getHolidays('2026', 'TW')).data).toEqual([
+      { date: '2026-01-01', name: '開國紀念日', localName: '開國紀念日', global: true, counties: null },
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
   it('VACAY-SVC-070g: rejects an invalid v4 payload without caching it', async () => {
@@ -175,7 +298,7 @@ describe('Vacay holiday provider', () => {
     vi.stubGlobal('fetch', fetchMock);
     const fresh = svc;
 
-    expect(await asLegacyResult(fresh.getCountries())).toEqual({ error: 'Failed to fetch countries', status: 502 });
+    expect(await fresh.getCountries()).toEqual({ data: [taiwan] });
     expect(await asLegacyResult(fresh.getHolidays('2026', 'DE'))).toEqual({
       error: 'Failed to fetch holidays',
       status: 502,
@@ -207,7 +330,7 @@ describe('Vacay holiday provider', () => {
       error: 'Failed to fetch holidays',
       status: 502,
     });
-    expect(await asLegacyResult(fresh.getCountries())).toEqual({ error: 'Failed to fetch countries', status: 502 });
+    expect(await fresh.getCountries()).toEqual({ data: [taiwan] });
   });
 
   it('VACAY-SVC-071: uses the holiday cache until its TTL expires', async () => {
